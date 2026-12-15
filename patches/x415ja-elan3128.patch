@@ -1,0 +1,223 @@
+diff --git a/libfprint/drivers/elanspi.c b/libfprint/drivers/elanspi.c
+index 9338013..2d6bd8c 100644
+--- a/libfprint/drivers/elanspi.c
++++ b/libfprint/drivers/elanspi.c
+@@ -24,12 +24,17 @@
+ #include "elanspi.h"
+ 
+ #include <linux/hidraw.h>
++#include <linux/gpio.h>
+ #include <sys/ioctl.h>
+ #include <sys/fcntl.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <linux/types.h>
+ #include <errno.h>
++#include <unistd.h>
++
++#define ELANSPI_X415_GPIOCHIP "/dev/gpiochip0"
++#define ELANSPI_X415_RESET_LINE 239
+ 
+ struct _FpiDeviceElanSpi
+ {
+@@ -82,6 +87,8 @@ struct _FpiDeviceElanSpi
+   gint     finger_wait_debounce;
+ 
+   gboolean deactivating, capturing;
++  /* the capturer that currently owns the capturing/deactivating flags */
++  FpiSsm  *capture_ssm;
+ 
+   /* active SPI status info */
+   int spi_fd;
+@@ -90,6 +97,65 @@ struct _FpiDeviceElanSpi
+ G_DECLARE_FINAL_TYPE (FpiDeviceElanSpi, fpi_device_elanspi, FPI, DEVICE_ELANSPI, FpImageDevice);
+ G_DEFINE_TYPE (FpiDeviceElanSpi, fpi_device_elanspi, FP_TYPE_IMAGE_DEVICE);
+ 
++static gboolean
++elanspi_do_gpioreset_x415 (GError **err)
++{
++  struct gpio_v2_line_request req = { 0 };
++  struct gpio_v2_line_values values = { 0 };
++  int chip_fd = -1;
++  int ret;
++
++  chip_fd = open (ELANSPI_X415_GPIOCHIP, O_RDONLY | O_CLOEXEC);
++  if (chip_fd < 0)
++    {
++      g_set_error (err, G_IO_ERROR, g_io_error_from_errno (errno),
++                   "unable to open fingerprint reset GPIO chip: %s",
++                   g_strerror (errno));
++      return FALSE;
++    }
++
++  req.offsets[0] = ELANSPI_X415_RESET_LINE;
++  req.num_lines = 1;
++  g_strlcpy (req.consumer, "libfprint-elanspi", sizeof (req.consumer));
++  req.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
++  req.config.num_attrs = 1;
++  req.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
++  req.config.attrs[0].attr.values = 0; /* ASUS asserts reset low first. */
++  req.config.attrs[0].mask = 1;
++
++  ret = ioctl (chip_fd, GPIO_V2_GET_LINE_IOCTL, &req);
++  int saved_errno = errno;
++  close (chip_fd);
++  if (ret < 0)
++    {
++      g_set_error (err, G_IO_ERROR, g_io_error_from_errno (saved_errno),
++                   "unable to request fingerprint reset GPIO: %s",
++                   g_strerror (saved_errno));
++      return FALSE;
++    }
++
++  /* ASUS writes 0 then 0xff for this pin, then waits 20 ms after release. */
++  g_usleep (1000);
++  values.mask = 1;
++  values.bits = 1;
++  ret = ioctl (req.fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &values);
++  if (ret < 0)
++    {
++      saved_errno = errno;
++      close (req.fd);
++      g_set_error (err, G_IO_ERROR, g_io_error_from_errno (saved_errno),
++                   "unable to release fingerprint reset GPIO: %s",
++                   g_strerror (saved_errno));
++      return FALSE;
++    }
++
++  g_usleep (20 * 1000);
++  close (req.fd);
++  fp_dbg ("<init> GPIO reset pulse completed on %s line %d",
++          ELANSPI_X415_GPIOCHIP, ELANSPI_X415_RESET_LINE);
++  return TRUE;
++}
++
+ static void
+ elanspi_do_hwreset (FpiDeviceElanSpi *self, GError **err)
+ {
+@@ -97,14 +163,22 @@ elanspi_do_hwreset (FpiDeviceElanSpi *self, GError **err)
+   if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
+     return;
+ 
++  if (fpi_device_get_driver_data (FP_DEVICE (self)) & ELANSPI_X415_GPIO_RESET)
++    {
++      elanspi_do_gpioreset_x415 (err);
++      return;
++    }
++
+   /*
+    * TODO: Make this also work with the non-HID cases
+    */
+ 
+-  int fd = open ((char *) fpi_device_get_udev_data (FP_DEVICE (self), FPI_DEVICE_UDEV_SUBTYPE_HIDRAW), O_RDWR);
++  const char *hidraw_path = fpi_device_get_udev_data (FP_DEVICE (self), FPI_DEVICE_UDEV_SUBTYPE_HIDRAW);
++  int fd = open ((char *) hidraw_path, O_RDWR);
+ 
+   if (fd < 0)
+     {
++      fp_dbg ("<init> could not open companion hidraw %s: %s", hidraw_path, g_strerror (errno));
+       g_set_error (err, G_IO_ERROR, g_io_error_from_errno (errno), "unable to open hid");
+       return;
+     }
+@@ -113,11 +187,14 @@ elanspi_do_hwreset (FpiDeviceElanSpi *self, GError **err)
+     0xe, 0, 0, 0, 0
+   };
+ 
+-  if (ioctl (fd, HIDIOCSFEATURE (5), &buf) != 5)
++  int reset_result = ioctl (fd, HIDIOCSFEATURE (5), &buf);
++  if (reset_result != 5)
+     {
++      fp_dbg ("<init> companion HID reset on %s returned %d: %s", hidraw_path, reset_result, g_strerror (errno));
+       g_set_error (err, G_IO_ERROR, g_io_error_from_errno (errno), "unable to reset via hid");
+       goto out;
+     }
++  fp_dbg ("<init> companion HID reset succeeded on %s", hidraw_path);
+ 
+ out:
+   close (fd);
+@@ -1561,7 +1638,8 @@ elanspi_open (FpImageDevice *dev)
+ 
+   G_DEBUG_HERE ();
+ 
+-  int spi_fd = open (fpi_device_get_udev_data (FP_DEVICE (dev), FPI_DEVICE_UDEV_SUBTYPE_SPIDEV), O_RDWR);
++  const char *spidev_path = fpi_device_get_udev_data (FP_DEVICE (dev), FPI_DEVICE_UDEV_SUBTYPE_SPIDEV);
++  int spi_fd = open (spidev_path, O_RDWR);
+ 
+   if (spi_fd < 0)
+     {
+@@ -1570,6 +1648,7 @@ elanspi_open (FpImageDevice *dev)
+       return;
+     }
+ 
++  fp_dbg ("<open> opened ELAN SPI node %s", spidev_path);
+   self->spi_fd = spi_fd;
+ 
+   fpi_image_device_open_complete (dev, NULL);
+@@ -1627,6 +1706,18 @@ elanspi_fp_capture_finish (FpiSsm *ssm, FpDevice *dev, GError *error)
+   FpImageDevice *idev = FP_IMAGE_DEVICE (dev);
+   FpiDeviceElanSpi *self = FPI_DEVICE_ELANSPI (dev);
+ 
++  /* In enroll, WAITUP_PROCESS reports finger off before completing, which
++   * starts the next capturer first. Don't let the old one clear the new
++   * one's state, or deactivate completes while it is still using the fd. */
++  if (ssm != self->capture_ssm)
++    {
++      fp_dbg ("<capture> stale capturer finished");
++      if (error)
++        g_error_free (error);
++      return;
++    }
++
++  self->capture_ssm = NULL;
+   self->capturing = FALSE;
+ 
+   if (self->deactivating)
+@@ -1655,10 +1746,10 @@ elanspi_change_state (FpImageDevice *dev, FpiImageDeviceState state)
+ 
+       /* start capturer */
+       self->capturing = TRUE;
+-      fpi_ssm_start (fpi_ssm_new (FP_DEVICE (dev),
+-                                  elanspi_fp_capture_ssm_handler,
+-                                  ELANSPI_FPCAPT_NSTATES),
+-                     elanspi_fp_capture_finish);
++      self->capture_ssm = fpi_ssm_new (FP_DEVICE (dev),
++                                       elanspi_fp_capture_ssm_handler,
++                                       ELANSPI_FPCAPT_NSTATES);
++      fpi_ssm_start (self->capture_ssm, elanspi_fp_capture_finish);
+ 
+       fp_dbg ("<change_state> started capturer");
+     }
+@@ -1701,7 +1792,11 @@ fpi_device_elanspi_class_init (FpiDeviceElanSpiClass *klass)
+   dev_class->scan_type = FP_SCAN_TYPE_SWIPE;
+   dev_class->nr_enroll_stages = 7;       /* these sensors are very hit or miss, may as well record a few extras */
+ 
+-  img_class->bz3_threshold = 24;
++  /* Experimental SIGFM matching profile for X415JA. The algorithm and
++   * threshold have not yet been validated for this sensor: verification
++   * currently reports no-match on this machine. */
++  img_class->algorithm = FPI_DEVICE_ALGO_SIGFM;
++  img_class->bz3_threshold = 100;
+   img_class->img_open = elanspi_open;
+   img_class->activate = elanspi_activate;
+   img_class->deactivate = elanspi_deactivate;
+diff --git a/libfprint/drivers/elanspi.h b/libfprint/drivers/elanspi.h
+index a8d7319..2088019 100644
+--- a/libfprint/drivers/elanspi.h
++++ b/libfprint/drivers/elanspi.h
+@@ -334,6 +334,7 @@ static const struct elanspi_regtable elanspi_calibration_table_new_page1 = {
+ #define ELANSPI_90RIGHT_ROTATE 3
+ 
+ #define ELANSPI_HV_FLIPPED 1
++#define ELANSPI_X415_GPIO_RESET (1ULL << 8)
+ 
+ #define ELANSPI_UDEV_TYPES FPI_DEVICE_UDEV_SUBTYPE_SPIDEV | FPI_DEVICE_UDEV_SUBTYPE_HIDRAW
+ #define ELANSPI_TP_VID 0x04f3
+@@ -341,6 +342,8 @@ static const struct elanspi_regtable elanspi_calibration_table_new_page1 = {
+ // using checkargs ACPI:HIDPID
+ static const FpIdEntry elanspi_id_table[] = {
+   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3057}, .driver_data = ELANSPI_180_ROTATE},
++  /* Vivobook X415JA candidate; rotation still needs validation on hardware. */
++  {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3128}, .driver_data = ELANSPI_90RIGHT_ROTATE | ELANSPI_X415_GPIO_RESET},
+   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3087}, .driver_data = ELANSPI_180_ROTATE},
+   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x30c6}, .driver_data = ELANSPI_180_ROTATE},
+   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN70A1", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3134}, .driver_data = ELANSPI_90LEFT_ROTATE},

@@ -1,0 +1,10 @@
+/build/
+/stage/
+*.dat
+*.dsl
+*.bmp
+*.pgm
+*.ppm
+*.raw
+*.fingerprint
+*.log
