@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$ROOT/libfprint"
-BUILD="$ROOT/build"
+BUILD="${BUILD_DIR:-$ROOT/build-x415ja}"
 STAGE="$ROOT/stage"
 LIBDIR="$STAGE/opt/libfprint-elan3128/lib/x86_64-linux-gnu"
 

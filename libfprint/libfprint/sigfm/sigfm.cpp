@@ -37,6 +37,7 @@
 
 #include <opencv2/opencv.hpp>
 #include <vector>
+#include <tuple>
 
 namespace bin {
 
@@ -60,23 +61,25 @@ struct deserializer<SigfmImgInfo> : public std::true_type {
 } // namespace bin
 
 namespace {
-constexpr auto distance_match = 0.75;
-constexpr auto length_match = 0.05;
-constexpr auto angle_match = 0.05;
+constexpr auto distance_match = 0.78;   // tuned on 8 fingers x 2 people (eFSA80SC)
+constexpr auto length_match = 0.10;
+constexpr auto angle_match = 0.10;
 constexpr auto min_match = 5;
 struct match {
-    cv::Point2i p1;
-    cv::Point2i p2;
-    match(cv::Point2i ip1, cv::Point2i ip2) : p1{ip1}, p2{ip2} {}
-    match() : p1{cv::Point2i(0, 0)}, p2{cv::Point2i(0, 0)} {}
+    // sub-pixel keypoint positions: on 80x80 images rounding to whole pixels
+    // distorts the short vectors used by the geometric check
+    cv::Point2f p1;
+    cv::Point2f p2;
+    match(cv::Point2f ip1, cv::Point2f ip2) : p1{ip1}, p2{ip2} {}
+    match() : p1{cv::Point2f(0, 0)}, p2{cv::Point2f(0, 0)} {}
     bool operator==(const match& right) const
     {
         return std::tie(this->p1, this->p2) == std::tie(right.p1, right.p2);
     }
     bool operator<(const match& right) const
     {
-        return (this->p1.y < right.p1.y) ||
-               ((this->p1.y < right.p1.y) && this->p1.x < right.p1.x);
+        return std::tie(this->p1.y, this->p1.x, this->p2.y, this->p2.x) <
+               std::tie(right.p1.y, right.p1.x, right.p2.y, right.p2.x);
     }
 };
 struct angle {
@@ -161,13 +164,16 @@ int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled)
             for (std::size_t k = j + 1; k < matches.size(); k++) {
                 match match_2 = matches[k];
 
-                int vec_1[2] = {match_1.p1.x - match_2.p1.x,
-                                match_1.p1.y - match_2.p1.y};
-                int vec_2[2] = {match_1.p2.x - match_2.p2.x,
-                                match_1.p2.y - match_2.p2.y};
+                double vec_1[2] = {match_1.p1.x - match_2.p1.x,
+                                   match_1.p1.y - match_2.p1.y};
+                double vec_2[2] = {match_1.p2.x - match_2.p2.x,
+                                   match_1.p2.y - match_2.p2.y};
 
                 double length_1 = sqrt(pow(vec_1[0], 2) + pow(vec_1[1], 2));
                 double length_2 = sqrt(pow(vec_2[0], 2) + pow(vec_2[1], 2));
+                if (length_1 == 0 || length_2 == 0) {
+                    continue;
+                }
 
                 if (1 - std::min(length_1, length_2) /
                             std::max(length_1, length_2) <=

@@ -336,6 +336,17 @@ static const struct elanspi_regtable elanspi_calibration_table_new_page1 = {
 #define ELANSPI_HV_FLIPPED 1
 #define ELANSPI_X415_GPIO_RESET (1ULL << 8)
 
+/* The 04f3:3128 pad is an 80x80 area sensor: one full frame per press. */
+#define ELANSPI_PRESS_MODE 0x10
+#define ELANSPI_PRESS_SETTLE_FRAMES 2
+#define ELANSPI_PRESS_MAX_FRAMES 30
+#define ELANSPI_PRESS_BLOCK 8
+#define ELANSPI_PRESS_BLOCK_MIN_SQ_STDDEV (250 * 250)
+#define ELANSPI_PRESS_GOOD_COVERAGE 90
+#define ELANSPI_PRESS_MIN_COVERAGE 80
+#define ELANSPI_PRESS_ENROLL_STAGES 20
+#define ELANSPI_PRESS_SIGFM_THRESHOLD 40
+
 #define ELANSPI_UDEV_TYPES FPI_DEVICE_UDEV_SUBTYPE_SPIDEV | FPI_DEVICE_UDEV_SUBTYPE_HIDRAW
 #define ELANSPI_TP_VID 0x04f3
 
@@ -343,7 +354,7 @@ static const struct elanspi_regtable elanspi_calibration_table_new_page1 = {
 static const FpIdEntry elanspi_id_table[] = {
   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3057}, .driver_data = ELANSPI_180_ROTATE},
   /* Vivobook X415JA candidate; rotation still needs validation on hardware. */
-  {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3128}, .driver_data = ELANSPI_90RIGHT_ROTATE | ELANSPI_X415_GPIO_RESET},
+  {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3128}, .driver_data = ELANSPI_90LEFT_ROTATE | ELANSPI_X415_GPIO_RESET | ELANSPI_PRESS_MODE},
   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3087}, .driver_data = ELANSPI_180_ROTATE},
   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x30c6}, .driver_data = ELANSPI_180_ROTATE},
   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN70A1", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3134}, .driver_data = ELANSPI_90LEFT_ROTATE},
@@ -366,18 +377,23 @@ static const FpIdEntry elanspi_id_table[] = {
 #define ELANSPI_MAX_REAL_INVALID_PERCENT 3
 
 #define ELANSPI_MIN_REAL_STDDEV (592 * 592)
-#define ELANSPI_MAX_EMPTY_STDDEV (350 * 350)
+#define ELANSPI_MAX_EMPTY_STDDEV (100 * 100)
 
 #define ELANSPI_MIN_FRAMES_DEBOUNCE 2
 
 #define ELANSPI_SWIPE_FRAMES_DISCARD 1
-#define ELANSPI_MIN_FRAMES_SWIPE (7 + ELANSPI_SWIPE_FRAMES_DISCARD)
-#define ELANSPI_MAX_FRAMES_SWIPE (20 + ELANSPI_SWIPE_FRAMES_DISCARD)
+#define ELANSPI_MIN_FRAMES_SWIPE (2 + ELANSPI_SWIPE_FRAMES_DISCARD)
+#define ELANSPI_MAX_FRAMES_SWIPE (7 + ELANSPI_SWIPE_FRAMES_DISCARD)
 
 #define ELANSPI_MAX_FRAME_HEIGHT 43
-#define ELANSPI_MIN_FRAME_TO_FRAME_DIFF (250 * 250)
-
+#define ELANSPI_MIN_FRAME_TO_FRAME_DIFF_VERIFY (175 * 175)
+#define ELANSPI_MIN_FRAME_TO_FRAME_DIFF_ENROLL (250 * 250)
 #define ELANSPI_HV_SENSOR_FRAME_DELAY 23
+
+/* background sanity check for HV sensors (see ELANSPI_INIT_BG_SAVE) */
+#define ELANSPI_HV_MAX_BG_SQ_STDDEV (300 * 300)
+#define ELANSPI_HV_MAX_BG_RETRIES 40
+#define ELANSPI_HV_BG_RETRY_DELAY_MS 250
 
 #define ELANSPI_OTP_TIMEOUT_USEC (12 * 1000)
 

@@ -20,6 +20,7 @@
 
 #define FP_COMPONENT "elanspi"
 
+#include <stdlib.h>
 #include "drivers_api.h"
 #include "elanspi.h"
 
@@ -77,8 +78,17 @@ struct _FpiDeviceElanSpi
 
   /* background / calibration parameters */
   guint16 *bg_image;
+  guint    bg_retries;
   guint16 *last_image;
   guint16 *prev_frame_image;
+
+  /* press mode (ELANSPI_PRESS_MODE): one full frame per touch */
+  guint16 *press_best_frame;
+  gint64   press_best_sq;
+  gint     press_best_cov;
+  gint64   last_sq_stddev;
+  gint     press_count;
+  gint     press_empty;
 
   gint     fp_empty_counter;
   GSList  *fp_frame_list;
@@ -1074,6 +1084,8 @@ do_sw_reset:
       self->last_image = g_malloc0 (self->sensor_width * self->sensor_height * 2);
       self->bg_image = g_malloc0 (self->sensor_width * self->sensor_height * 2);
       self->prev_frame_image = g_malloc0 (self->sensor_width * self->sensor_height * 2);
+      g_clear_pointer (&self->press_best_frame, g_free);
+      self->press_best_frame = g_malloc0 (self->sensor_width * self->sensor_height * 2);
       /* reset again */
       goto do_sw_reset;
 
@@ -1214,6 +1226,39 @@ do_sw_reset:
       return;
 
     case ELANSPI_INIT_BG_SAVE:
+      /* HV sensors are recalibrated on every activation (i.e. between enroll
+       * stages). If a finger is still resting on the sensor, the gain search
+       * and the background frame get polluted and every later frame is
+       * corrected to all-invalid, so no finger is ever detected again.
+       * An empty eFSA80SC frame is flat (raw stddev ~80); a finger gives
+       * >1000. Wait for the sensor to be empty and recalibrate. */
+      if (self->sensor_id == 0xe)
+        {
+          gint n = self->sensor_height * self->sensor_width;
+          gint64 mean = 0, sq = 0;
+
+          for (int i = 0; i < n; i++)
+            mean += self->last_image[i];
+          mean /= n;
+          for (int i = 0; i < n; i++)
+            {
+              gint64 k = (gint64) self->last_image[i] - mean;
+              sq += k * k;
+            }
+          sq /= n;
+
+          if (sq > ELANSPI_HV_MAX_BG_SQ_STDDEV && self->bg_retries < ELANSPI_HV_MAX_BG_RETRIES)
+            {
+              self->bg_retries += 1;
+              fp_dbg ("<init/bg> background not empty (sq_stddev=%" G_GINT64_FORMAT ", mean=%" G_GINT64_FORMAT "), finger on sensor? recalibrating (try %u)",
+                      sq, mean, self->bg_retries);
+              fpi_ssm_jump_to_state_delayed (ssm, ELANSPI_INIT_CALIBRATE, ELANSPI_HV_BG_RETRY_DELAY_MS);
+              return;
+            }
+          fp_dbg ("<init/bg> background accepted (sq_stddev=%" G_GINT64_FORMAT ", mean=%" G_GINT64_FORMAT ", retries=%u)",
+                  sq, mean, self->bg_retries);
+          self->bg_retries = 0;
+        }
       memcpy (self->bg_image, self->last_image, self->sensor_height * self->sensor_width * 2);
       fpi_ssm_mark_completed (ssm);
       return;
@@ -1316,6 +1361,7 @@ elanspi_guess_image (FpiDeviceElanSpi *self, guint16 *raw_image)
   if (sq_stddev < ELANSPI_MAX_EMPTY_STDDEV)
     is_empty += 1;
 
+  self->last_sq_stddev = sq_stddev;
   fp_dbg ("<guess> stddev=%" G_GUINT64_FORMAT "d, ip=%d, is_fp=%d, is_empty=%d", sq_stddev, invalid_percent, is_fp, is_empty);
 
   if (is_fp > is_empty)
@@ -1406,11 +1452,52 @@ elanspi_fp_assembling_get_pixel (struct fpi_frame_asmbl_ctx *ctx, struct fpi_fra
   return frame->data[y * ctx->frame_width + x];
 }
 
+/* Separable gaussian smoothing pass (sigma ~1.2, radius 3). Suppresses
+ * sensor-noise speckle that otherwise produces spurious, non-repeatable
+ * image features on the eFSA80SC. */
+static void
+elanspi_smooth_image (FpImage *img)
+{
+  /* gaussian kernel, sigma=1.2 */
+  static const guint kern[7] = { 34, 111, 218, 298, 218, 111, 34 };
+  guint w = img->width, h = img->height;
+  g_autofree guint8 *tmp = g_malloc (w * h);
+  guint8 *data = (guint8 *) img->data;
+
+  for (guint y = 0; y < h; y++)
+    for (guint x = 0; x < w; x++)
+      {
+        guint acc = 0, wsum = 0;
+        for (gint k = -3; k <= 3; k++)
+          {
+            gint xx = (gint) x + k;
+            if (xx < 0 || xx >= (gint) w)
+              continue;
+            acc += kern[k + 3] * data[y * w + xx];
+            wsum += kern[k + 3];
+          }
+        tmp[y * w + x] = acc / wsum;
+      }
+  for (guint y = 0; y < h; y++)
+    for (guint x = 0; x < w; x++)
+      {
+        guint acc = 0, wsum = 0;
+        for (gint k = -3; k <= 3; k++)
+          {
+            gint yy = (gint) y + k;
+            if (yy < 0 || yy >= (gint) h)
+              continue;
+            acc += kern[k + 3] * tmp[yy * w + x];
+            wsum += kern[k + 3];
+          }
+        data[y * w + x] = acc / wsum;
+      }
+}
+
 static void
 elanspi_fp_frame_stitch_and_submit (FpiDeviceElanSpi *self)
 {
   g_autoptr(FpImage) img = NULL;
-  g_autoptr(FpImage) scaled = NULL;
   struct fpi_frame_asmbl_ctx assembling_ctx = {
     .image_width = (self->frame_width * 3) / 2,
 
@@ -1425,12 +1512,17 @@ elanspi_fp_frame_stitch_and_submit (FpiDeviceElanSpi *self)
 
   fpi_do_movement_estimation (&assembling_ctx, frame_start);
   img = fpi_assemble_frames (&assembling_ctx, frame_start);
-  scaled = fpi_image_resize (img, 2, 2);
 
-  scaled->flags |= FPI_IMAGE_PARTIAL | FPI_IMAGE_COLORS_INVERTED;
+  /* The assembled image is used at native scale: its ~10px ridge period is
+   * already in the matcher's expected band, and a 2x upscale only starves
+   * feature extraction. FPI_IMAGE_PARTIAL is not set since on these narrow
+   * strips it would cull most minutiae as perimeter points. Light smoothing
+   * suppresses sensor noise that otherwise creates spurious features. */
+  elanspi_smooth_image (img);
+  img->flags |= FPI_IMAGE_COLORS_INVERTED;
 
   /* submit image */
-  fpi_image_device_image_captured (FP_IMAGE_DEVICE (self), g_steal_pointer (&scaled));
+  fpi_image_device_image_captured (FP_IMAGE_DEVICE (self), g_steal_pointer (&img));
 
   /* clean out frame data */
   g_slist_free_full (g_steal_pointer (&self->fp_frame_list), g_free);
@@ -1459,9 +1551,165 @@ elanspi_get_frame_diff_stddev_sq (FpiDeviceElanSpi *self, guint16 *frame1, guint
   return sq_stddev;
 }
 
+static gboolean
+elanspi_is_press_mode (FpiDeviceElanSpi *self)
+{
+  return (fpi_device_get_driver_data (FP_DEVICE (self)) & ELANSPI_PRESS_MODE) != 0;
+}
+
+/* Percentage of 8x8 blocks that contain ridges (block stddev of the
+ * background-corrected raw frame above a threshold). An empty area of an
+ * eFSA80SC frame has a block stddev of ~10-30, ridges give ~1000. */
+static gint
+elanspi_press_coverage (FpiDeviceElanSpi *self, const guint16 *raw)
+{
+  gint w = self->sensor_width, h = self->sensor_height;
+  gint blocks = 0, covered = 0;
+
+  for (gint by = 0; by + ELANSPI_PRESS_BLOCK <= h; by += ELANSPI_PRESS_BLOCK)
+    for (gint bx = 0; bx + ELANSPI_PRESS_BLOCK <= w; bx += ELANSPI_PRESS_BLOCK)
+      {
+        gint64 sum = 0, sq = 0;
+        gint n = ELANSPI_PRESS_BLOCK * ELANSPI_PRESS_BLOCK;
+
+        for (gint y = by; y < by + ELANSPI_PRESS_BLOCK; y++)
+          for (gint x = bx; x < bx + ELANSPI_PRESS_BLOCK; x++)
+            {
+              gint i = y * w + x;
+              gint64 v = raw[i] > self->bg_image[i] ? raw[i] - self->bg_image[i] : 0;
+              sum += v;
+              sq += v * v;
+            }
+        blocks += 1;
+        if (sq / n - (sum / n) * (sum / n) > ELANSPI_PRESS_BLOCK_MIN_SQ_STDDEV)
+          covered += 1;
+      }
+
+  return blocks ? (100 * covered) / blocks : 0;
+}
+
+/* Submit one whole sensor frame (bg corrected, rotated, contrast mapped). */
+static void
+elanspi_press_submit (FpiDeviceElanSpi *self, guint16 *raw)
+{
+  g_autoptr(FpImage) img = NULL;
+  guint8 saved_w = self->frame_width, saved_h = self->frame_height;
+  int rotation = fpi_device_get_driver_data (FP_DEVICE (self)) & 3;
+
+  /* use the full sensor area instead of a swipe strip */
+  if (rotation == ELANSPI_90LEFT_ROTATE || rotation == ELANSPI_90RIGHT_ROTATE)
+    {
+      self->frame_width = self->sensor_height;
+      self->frame_height = self->sensor_width;
+    }
+  else
+    {
+      self->frame_width = self->sensor_width;
+      self->frame_height = self->sensor_height;
+    }
+
+  img = fp_image_new (self->frame_width, self->frame_height);
+  elanspi_correct_with_bg (self, raw);
+  elanspi_process_frame (self, raw, (guint8 *) img->data);
+
+  self->frame_width = saved_w;
+  self->frame_height = saved_h;
+
+  elanspi_smooth_image (img);
+  img->flags |= FPI_IMAGE_COLORS_INVERTED;
+  fpi_image_device_image_captured (FP_IMAGE_DEVICE (self), g_steal_pointer (&img));
+}
+
+/* Returns TRUE when a capture finished (submitted or rejected). */
+static gboolean
+elanspi_press_frame_handler (FpiDeviceElanSpi *self)
+{
+  gsize sz = self->sensor_height * self->sensor_width * 2;
+
+  switch (elanspi_guess_image (self, self->last_image))
+    {
+    case ELANSPI_GUESS_FINGERPRINT:
+      {
+        gint cov = elanspi_press_coverage (self, self->last_image);
+
+        self->press_empty = 0;
+        self->press_count += 1;
+        fp_dbg ("<press> frame %d coverage %d%%", self->press_count, cov);
+
+        /* skip the first frames while the finger is still landing, then keep
+         * the frame covering most of the sensor. Overall contrast is not a
+         * good measure: a half covered frame has the most of it. */
+        if (self->press_count > ELANSPI_PRESS_SETTLE_FRAMES &&
+            (cov > self->press_best_cov ||
+             (cov == self->press_best_cov && self->last_sq_stddev > self->press_best_sq)))
+          {
+            self->press_best_cov = cov;
+            self->press_best_sq = self->last_sq_stddev;
+            memcpy (self->press_best_frame, self->last_image, sz);
+          }
+
+        if (self->press_count > ELANSPI_PRESS_SETTLE_FRAMES + 1 &&
+            self->press_best_cov >= ELANSPI_PRESS_GOOD_COVERAGE)
+          {
+            fp_dbg ("<press> submitting frame (coverage %d%%)", self->press_best_cov);
+            elanspi_press_submit (self, self->press_best_frame);
+            return TRUE;
+          }
+
+        if (self->press_count >= ELANSPI_PRESS_MAX_FRAMES)
+          {
+            if (self->press_best_cov >= ELANSPI_PRESS_MIN_COVERAGE)
+              {
+                fp_dbg ("<press> submitting best frame after timeout (coverage %d%%)", self->press_best_cov);
+                elanspi_press_submit (self, self->press_best_frame);
+              }
+            else
+              {
+                fp_dbg ("<press> finger not covering the sensor (best coverage %d%%)", self->press_best_cov);
+                fpi_image_device_retry_scan (FP_IMAGE_DEVICE (self), FP_DEVICE_RETRY_CENTER_FINGER);
+              }
+            return TRUE;
+          }
+        return FALSE;
+      }
+
+    case ELANSPI_GUESS_EMPTY:
+      self->press_empty += 1;
+      if (self->press_count && self->press_empty > 1)
+        {
+          fp_dbg ("<press> finger lifted too early (%d frames)", self->press_count);
+          fpi_image_device_retry_scan (FP_IMAGE_DEVICE (self), FP_DEVICE_RETRY_REMOVE_FINGER);
+          return TRUE;
+        }
+      return FALSE;
+
+    case ELANSPI_GUESS_UNKNOWN:
+    default:
+      return FALSE;
+    }
+}
+
 static void
 elanspi_fp_frame_handler (FpiSsm *ssm, FpiDeviceElanSpi *self)
 {
+  if (elanspi_is_press_mode (self))
+    {
+      if (elanspi_press_frame_handler (self))
+        {
+          self->finger_wait_debounce = 0;
+          fpi_ssm_jump_to_state (ssm, ELANSPI_FPCAPT_WAITUP_CAPTURE);
+        }
+      else if (self->sensor_id == 0xe)
+        {
+          fpi_ssm_jump_to_state_delayed (ssm, ELANSPI_FPCAPT_FP_CAPTURE, ELANSPI_HV_SENSOR_FRAME_DELAY);
+        }
+      else
+        {
+          fpi_ssm_jump_to_state (ssm, ELANSPI_FPCAPT_FP_CAPTURE);
+        }
+      return;
+    }
+
   g_autofree struct fpi_frame *this_frame = NULL;
 
   switch (elanspi_guess_image (self, self->last_image))
@@ -1522,7 +1770,19 @@ elanspi_fp_frame_handler (FpiSsm *ssm, FpiDeviceElanSpi *self)
         {
           gint difference = elanspi_get_frame_diff_stddev_sq (self, self->last_image, self->prev_frame_image);
           fp_dbg ("<fp_frame> diff = %d", difference);
-          if (difference < ELANSPI_MIN_FRAME_TO_FRAME_DIFF)
+          gboolean is_enroll =
+          fpi_device_get_current_action (FP_DEVICE (self)) ==
+          FPI_DEVICE_ACTION_ENROLL;
+        gint min_frame_diff =
+          is_enroll
+          ? ELANSPI_MIN_FRAME_TO_FRAME_DIFF_ENROLL
+          : ELANSPI_MIN_FRAME_TO_FRAME_DIFF_VERIFY;
+
+        fp_dbg ("<fp_frame> threshold = %d, profile = %s",
+                min_frame_diff,
+                is_enroll ? "enroll" : "verify");
+
+        if (difference < min_frame_diff)
             {
               fp_dbg ("<fp_frame> ignoring b.c. difference is too small");
               break;
@@ -1599,6 +1859,10 @@ elanspi_fp_capture_ssm_handler (FpiSsm *ssm, FpDevice *dev)
       self->finger_wait_debounce = 0;
       g_slist_free_full (g_steal_pointer (&self->fp_frame_list), g_free);
       self->fp_empty_counter = 0;
+      self->press_count = 0;
+      self->press_empty = 0;
+      self->press_best_sq = -1;
+      self->press_best_cov = -1;
 
       /* report finger status */
       fpi_image_device_report_finger_status (FP_IMAGE_DEVICE (self), TRUE);
@@ -1650,6 +1914,19 @@ elanspi_open (FpImageDevice *dev)
 
   fp_dbg ("<open> opened ELAN SPI node %s", spidev_path);
   self->spi_fd = spi_fd;
+
+  if (fpi_device_get_driver_data (FP_DEVICE (dev)) & ELANSPI_PRESS_MODE)
+    {
+      const gchar *th_env = g_getenv ("ELANSPI_SIGFM_THRESHOLD");
+      gint threshold = th_env ? atoi (th_env) : ELANSPI_PRESS_SIGFM_THRESHOLD;
+
+      /* one press only sees a small patch of the fingertip, so enroll more
+       * patches to cover it */
+      fpi_device_set_scan_type (FP_DEVICE (dev), FP_SCAN_TYPE_PRESS);
+      fpi_device_set_nr_enroll_stages (FP_DEVICE (dev), ELANSPI_PRESS_ENROLL_STAGES);
+      fpi_image_device_set_bz3_threshold (dev, threshold > 0 ? threshold : ELANSPI_PRESS_SIGFM_THRESHOLD);
+      fp_dbg ("<open> press mode: %d enroll stages, sigfm threshold %d", ELANSPI_PRESS_ENROLL_STAGES, threshold);
+    }
 
   fpi_image_device_open_complete (dev, NULL);
 }
@@ -1774,9 +2051,25 @@ fpi_device_elanspi_finalize (GObject *this)
   g_clear_pointer (&self->bg_image, g_free);
   g_clear_pointer (&self->last_image, g_free);
   g_clear_pointer (&self->prev_frame_image, g_free);
+  g_clear_pointer (&self->press_best_frame, g_free);
   g_slist_free_full (g_steal_pointer (&self->fp_frame_list), g_free);
 
   G_OBJECT_CLASS (fpi_device_elanspi_parent_class)->finalize (this);
+}
+
+/* Report press mode and the real number of enroll stages as soon as the
+ * device exists (not only once it is opened), so enrollment UIs such as KDE
+ * System Settings say "press" and show the right progress. */
+static void
+fpi_device_elanspi_constructed (GObject *obj)
+{
+  G_OBJECT_CLASS (fpi_device_elanspi_parent_class)->constructed (obj);
+
+  if (fpi_device_get_driver_data (FP_DEVICE (obj)) & ELANSPI_PRESS_MODE)
+    {
+      fpi_device_set_scan_type (FP_DEVICE (obj), FP_SCAN_TYPE_PRESS);
+      fpi_device_set_nr_enroll_stages (FP_DEVICE (obj), ELANSPI_PRESS_ENROLL_STAGES);
+    }
 }
 
 static void
@@ -1804,4 +2097,5 @@ fpi_device_elanspi_class_init (FpiDeviceElanSpiClass *klass)
   img_class->img_close = elanspi_close;
 
   G_OBJECT_CLASS (klass)->finalize = fpi_device_elanspi_finalize;
+  G_OBJECT_CLASS (klass)->constructed = fpi_device_elanspi_constructed;
 }
